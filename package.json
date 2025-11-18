@@ -1,0 +1,31 @@
+{
+  "name": "langchain-agent",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node app.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/richapegasus66/langchain-agent.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/richapegasus66/langchain-agent/issues"
+  },
+  "homepage": "https://github.com/richapegasus66/langchain-agent#readme",
+  "description": "",
+  "dependencies": {
+    "@langchain/anthropic": "^1.0.1",
+    "@langchain/openai": "^1.1.1",
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.3",
+    "express": "^5.1.0",
+    "langchain": "^1.0.4",
+    "openai": "^6.9.0"
+  }
+}
