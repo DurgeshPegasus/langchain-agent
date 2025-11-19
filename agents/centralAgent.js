@@ -65,11 +65,7 @@ export async function centralAgentHandler({ userId, message, memory, bearerToken
       // If it's a greeting or very short/unclear message, greet the user
       if (isGreeting || lowerMessage.length < 10) {
         const greetingResponse = {
-          text: "Hello! I'm your logistics assistant. I can help you with:\n\n" +
-                "📦 **Tracking** - Track shipments, check status, get delivery updates\n" +
-                "🚚 **Pickup** - Schedule or cancel pickups\n" +
-                "📊 **Dashboard** - View analytics, KPIs, and performance metrics\n\n" +
-                "What would you like to do today?",
+          text: "Hello! I'm your logistics assistant. I can help you with tracking shipments, scheduling pickups, or viewing your dashboard analytics. What would you like to do today?",
           events: []
         };
         

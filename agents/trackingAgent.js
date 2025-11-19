@@ -12,6 +12,179 @@ dotenv.config();
 let llm;
 
 /**
+ * Helper to format address
+ */
+function formatAddress(addr) {
+  if (!addr) return '';
+  const parts = [
+    addr.addressLine1,
+    addr.addressLine2,
+    addr.city,
+    addr.stateCode,
+    addr.zipCode,
+    addr.countryCode
+  ].filter(Boolean);
+  return parts.join(', ');
+}
+
+/**
+ * Generate event data based on event type and tracking data
+ * @param {string} eventType - Event type from Claude's response
+ * @param {Object} apiResponse - Tracking API response (includes locationCoordinates)
+ * @returns {Object} Event object with type and data
+ */
+function generateEventData(eventType, apiResponse) {
+  const origin = apiResponse.shipperAddress 
+    ? `${apiResponse.shipperAddress.city}, ${apiResponse.shipperAddress.stateCode}`
+    : apiResponse.originAirport || 'Unknown';
+  const destination = apiResponse.consigneeAddress
+    ? `${apiResponse.consigneeAddress.city}, ${apiResponse.consigneeAddress.stateCode}`
+    : apiResponse.destinationAirport || 'Unknown';
+
+  const eventDataMap = {
+    show_map: {
+      origin,
+      destination,
+      shipperCountryCode: apiResponse.shipperAddress?.countryCode || '',
+      consigneeCountryCode: apiResponse.consigneeAddress?.countryCode || '',
+      locationCoordinates: apiResponse.locationCoordinates || []
+    },
+    show_shipper_card: {
+      shipperName: apiResponse.shipperAddress?.name || apiResponse.shipperName || '',
+      shipperAddress: formatAddress(apiResponse.shipperAddress)
+    },
+    show_consignee_card: {
+      consigneeName: apiResponse.consigneeAddress?.name || apiResponse.consigneeName || '',
+      consigneeAddress: formatAddress(apiResponse.consigneeAddress)
+    },
+    show_shipment_summary_card: {
+      trackingNo: apiResponse.shipmentNumber || apiResponse.shipmentFacts?.trackingNo || '',
+      referenceNo: apiResponse.referenceNo || apiResponse.shipmentFacts?.referenceNo || '',
+      serviceLevelDesc: apiResponse.serviceLevelDesc || apiResponse.serviceLevel || '',
+      chargeback: apiResponse.chargeback || apiResponse.shipmentFacts?.chargeback || '',
+      specialInstruction: apiResponse.specialInstruction || apiResponse.shipmentFacts?.specialInstruction || '',
+      originAirport: apiResponse.originAirport || '',
+      destinationAirport: apiResponse.destinationAirport || '',
+      latestStatus: apiResponse.shipmentMilestone?.[0]?.status || '',
+      deliveredDate: apiResponse.podDateTime || apiResponse.deliveredDate || ''
+    },
+    show_milestone_timeline: (apiResponse.shipmentMilestone || []).map(m => ({
+      status: m.status || '',
+      eventDateTime: m.eventDateTime || m.date || '',
+      note: m.note || m.location || ''
+    })),
+    show_line_item_card: (apiResponse.lineItems || apiResponse.shipmentLineItemDetails || []).map(item => ({
+      description: item.description || item.itemDescription || '',
+      pieces: item.pieces || item.quantity || '',
+      weight: item.weight || ''
+    })),
+    show_reference_card: {
+      referenceNo: apiResponse.referenceNo || apiResponse.shipmentFacts?.referenceNo || '',
+      specialInstruction: apiResponse.specialInstruction || apiResponse.shipmentFacts?.specialInstruction || ''
+    },
+    show_delivery_card: {
+      deliveredDate: apiResponse.podDateTime || apiResponse.deliveredDate || '',
+      location: apiResponse.podLocation || '',
+      signedBy: apiResponse.podName || '',
+      note: apiResponse.podNote || '',
+      podDateTime: apiResponse.podDateTime || ''
+    },
+    show_document_card: (apiResponse.documents || apiResponse.shipmentDocumentDetails || []).map(doc => ({
+      documentType: doc.documentType || doc.type || '',
+      documentName: doc.documentName || doc.name || '',
+      documentUrl: doc.documentUrl || doc.url || ''
+    })),
+    show_eta_card: {
+      requestedDeliveryDate: (apiResponse.requestedDeliveryDate && !apiResponse.requestedDeliveryDate.startsWith('1900-01-01')) 
+        ? apiResponse.requestedDeliveryDate : ''
+    },
+    show_performance_card: {
+      serviceLevel: apiResponse.serviceLevelDesc || apiResponse.serviceLevel || '',
+      expectedDelivery: apiResponse.requestedDeliveryDate || '',
+      onTimeLikelihood: 'High',
+      carrierReliability: 'Excellent'
+    }
+  };
+
+  return {
+    type: eventType,
+    data: eventDataMap[eventType] || {}
+  };
+}
+
+/**
+ * Use LLM to extract shipment information from user message
+ * @param {string} message - User message
+ * @param {Object} llmInstance - LLM instance
+ * @returns {Promise<Object>} Extracted info: { shipmentNumber, shipmentType, needsMoreInfo, missingInfo }
+ */
+async function extractShipmentInfo(message, llmInstance) {
+  const extractionPrompt = `Extract shipment tracking information from the user's message.
+
+Rules:
+1. Look for a shipment number (6 or more digits)
+2. Look for shipment type indicators:
+   - "domestic", "dom", "D" → return "D"
+   - "international", "intl", "I" → return "I"
+   - "it's domestic", "its domestic" → return "D"
+   - "it's international", "its international" → return "I"
+3. If ONLY shipment type is mentioned (without number), still extract the type
+4. Set needsMoreInfo to false if you found at least one piece of information
+
+Respond ONLY with valid JSON in this exact format:
+{
+  "shipmentNumber": "123456" or null,
+  "shipmentType": "D" or "I" or null,
+  "needsMoreInfo": true or false,
+  "missingInfo": "shipment type" or "shipment number" or "shipment number and type" or null
+}
+
+Examples:
+- "Track 123456 domestic" → {"shipmentNumber": "123456", "shipmentType": "D", "needsMoreInfo": false, "missingInfo": null}
+- "Track 123456" → {"shipmentNumber": "123456", "shipmentType": null, "needsMoreInfo": true, "missingInfo": "shipment type"}
+- "It's domestic" → {"shipmentNumber": null, "shipmentType": "D", "needsMoreInfo": false, "missingInfo": null}
+- "domestic" → {"shipmentNumber": null, "shipmentType": "D", "needsMoreInfo": false, "missingInfo": null}
+
+User message: "${message}"`;
+
+  try {
+    const response = await llmInstance.invoke([new HumanMessage(extractionPrompt)]);
+    let content = response.content.trim();
+    
+    // Clean up markdown code blocks if present
+    if (content.startsWith('```json')) {
+      content = content.replace(/^```json\s*/, '').replace(/\s*```$/, '');
+    } else if (content.startsWith('```')) {
+      content = content.replace(/^```\s*/, '').replace(/\s*```$/, '');
+    }
+    
+    const extracted = JSON.parse(content);
+    console.log('[extractShipmentInfo] Input:', message);
+    console.log('[extractShipmentInfo] Extracted:', JSON.stringify(extracted));
+    return extracted;
+  } catch (error) {
+    console.error('Error extracting shipment info:', error);
+    // Fallback: basic extraction
+    const shipmentNumberMatch = message.match(/\b\d{6,}\b/);
+    const lowerMsg = message.toLowerCase();
+    let shipmentType = null;
+    
+    if (lowerMsg.includes('domestic') || lowerMsg.includes('dom')) {
+      shipmentType = 'D';
+    } else if (lowerMsg.includes('international') || lowerMsg.includes('intl')) {
+      shipmentType = 'I';
+    }
+    
+    return {
+      shipmentNumber: shipmentNumberMatch ? shipmentNumberMatch[0] : null,
+      shipmentType: shipmentType,
+      needsMoreInfo: !shipmentNumberMatch && !shipmentType,
+      missingInfo: shipmentNumberMatch ? "shipment type" : (shipmentType ? "shipment number" : "shipment number and type")
+    };
+  }
+}
+
+/**
  * Tracking agent handler for logistics chatbot
  * Uses LLM with system prompt to handle tracking requests intelligently
  * @param {Object} params - Handler parameters
@@ -48,19 +221,22 @@ export async function trackingAgentHandler({ userId, message, memory, bearerToke
     const chatHistory = await memory.chatHistory.getMessages();
     const isFirstMessage = chatHistory.length === 0;
     
-    // Extract shipment number from message (6+ digits)
-    const shipmentNumberMatch = message.match(/\b\d{6,}\b/);
-    
-    // If first message and no shipment number, greet the user
-    if (isFirstMessage && !shipmentNumberMatch && !cachedTrackingData) {
-      return {
-        text: "Hi! I'm your tracking assistant. How can I help you today?",
-        events: [],
-        rawData: null
-      };
+    // If first message and no cached data, greet the user
+    if (isFirstMessage && !cachedTrackingData) {
+      // Use LLM to extract shipment info
+      const extractedInfo = await extractShipmentInfo(message, llm);
+      
+      // If no shipment number in first message, greet
+      if (!extractedInfo.shipmentNumber) {
+        return {
+          text: "Hi! I'm your tracking assistant. To track a shipment, please provide the shipment number and specify if it's domestic or international. For example: 'Track shipment 123456 domestic' or 'Track 123456 international'.",
+          events: [],
+          rawData: null
+        };
+      }
     }
     
-    // If first message but has shipment number, or not first message, process the request
+    // Check if refresh is needed
     const needsRefresh = message.toLowerCase().includes('refresh') || message.toLowerCase().includes('update');
     
     // Check memory for previous tracking data
@@ -69,29 +245,71 @@ export async function trackingAgentHandler({ userId, message, memory, bearerToke
       previousTrackingData = cachedTrackingData.output;
     }
     
-    // Extract shipment type if mentioned (D for Domestic, I for International)
-    const lowerMessage = message.toLowerCase();
-    let shipmentType = "D"; // Default to Domestic
-    if (lowerMessage.includes('international') || lowerMessage.includes('i ')) {
-      shipmentType = "I";
+    // Use LLM to extract shipment information from the message
+    const extractedInfo = await extractShipmentInfo(message, llm);
+    
+    // Check conversation history for previously mentioned shipment number
+    let previousShipmentNumber = null;
+    const historyMessages = await memory.chatHistory.getMessages();
+    console.log('[trackingAgent] History length:', historyMessages.length);
+    
+    for (let i = historyMessages.length - 1; i >= 0; i--) {
+      const msg = historyMessages[i];
+      console.log('[trackingAgent] Checking message', i, '- Type:', msg.constructor.name, '- Content preview:', msg.content.substring(0, 100));
+      
+      if (msg.constructor.name === 'HumanMessage') {
+        const match = msg.content.match(/\b\d{6,}\b/);
+        if (match) {
+          previousShipmentNumber = match[0];
+          console.log('[trackingAgent] Found shipment number in history:', previousShipmentNumber);
+          break;
+        }
+      }
     }
     
-    // If no shipment number found AND no cached data, check if user is asking about cached data
-    if (!shipmentNumberMatch && !cachedTrackingData) {
-      // Check if user is asking about shipment details (shipper, consignee, etc.)
-      const detailKeywords = ['shipper', 'consignee', 'address', 'status', 'delivery', 'eta', 'origin', 'destination'];
-      const isDetailQuestion = detailKeywords.some(keyword => lowerMessage.includes(keyword));
+    if (!previousShipmentNumber) {
+      console.log('[trackingAgent] No shipment number found in conversation history');
+    }
+    
+    // Determine shipment number: current message > cached data > conversation history
+    const shipmentNumber = extractedInfo.shipmentNumber || 
+                          cachedTrackingData?.input?.shipmentNumber || 
+                          previousShipmentNumber || 
+                          null;
+    
+    // Determine shipment type: current message > cached data
+    const shipmentType = extractedInfo.shipmentType || 
+                        cachedTrackingData?.input?.shipmentType || 
+                        null;
+    
+    console.log('[trackingAgent] Shipment Number:', shipmentNumber, '(from:', extractedInfo.shipmentNumber ? 'current' : cachedTrackingData?.input?.shipmentNumber ? 'cache' : previousShipmentNumber ? 'history' : 'none', ')');
+    console.log('[trackingAgent] Shipment Type:', shipmentType, '(from:', extractedInfo.shipmentType ? 'current' : cachedTrackingData?.input?.shipmentType ? 'cache' : 'none', ')');
+    
+    // If no shipment number found anywhere, ask for it
+    if (!shipmentNumber) {
+      const responseText = "I couldn't find a shipment number in your message. Please provide a shipment number (6 or more digits) and specify if it's domestic or international. For example: 'Track 123456 domestic'.";
       
-      if (isDetailQuestion) {
-        return {
-          text: "I don't have any shipment information in memory. Please provide a shipment number (6 or more digits) to track your shipment.",
-          events: [],
-          rawData: null
-        };
-      }
+      // Save to memory before returning
+      await memory.chatHistory.addMessage(new HumanMessage(message));
+      await memory.chatHistory.addMessage(new AIMessage(responseText));
       
       return {
-        text: "I couldn't find a shipment number in your message. Please provide a shipment number (6 or more digits) to track your shipment.",
+        text: responseText,
+        events: [],
+        rawData: null
+      };
+    }
+    
+    // If shipment number exists but type is missing, ask for it
+    if (shipmentNumber && !shipmentType) {
+      const responseText = `I found shipment number ${shipmentNumber}. Is this a domestic or international shipment? Please specify.`;
+      
+      // Save to memory before returning
+      await memory.chatHistory.addMessage(new HumanMessage(message));
+      await memory.chatHistory.addMessage(new AIMessage(responseText));
+      
+      return {
+        text: responseText,
         events: [],
         rawData: null
       };
@@ -100,16 +318,15 @@ export async function trackingAgentHandler({ userId, message, memory, bearerToke
     // Determine if we need to call the tool
     let apiResponse = null;
     let toolResult = null;
-    const shipmentNumber = shipmentNumberMatch ? shipmentNumberMatch[0] : (cachedTrackingData?.input?.shipmentNumber || null);
     
     // Call the tool if:
-    // 1. We have a shipment number in the current message AND (no cached data OR refresh requested OR first message)
+    // 1. We have both shipment number and type in the current message AND (no cached data OR refresh requested)
     // 2. OR we have a shipment number but cached data is for a different shipment
-    const shouldCallTool = shipmentNumberMatch && shipmentNumber && 
-      (!previousTrackingData || needsRefresh || (isFirstMessage && shipmentNumberMatch));
+    const shouldCallTool = shipmentNumber && shipmentType && 
+      (!previousTrackingData || needsRefresh || (extractedInfo.shipmentNumber && !cachedTrackingData));
     
     if (shouldCallTool) {
-      // Use new tool structure with executeTool
+      // Use new tool structure with executeTool (now includes location coordinates)
       toolResult = await trackingTool.func({
         sessionId: userId,
         bearerToken,
@@ -119,7 +336,7 @@ export async function trackingAgentHandler({ userId, message, memory, bearerToke
       
       // Extract data from executeTool result
       if (toolResult.success && toolResult.data) {
-        apiResponse = toolResult.data;
+        apiResponse = toolResult.data; // Now includes locationCoordinates
       } else if (toolResult.success && toolResult.rawText) {
         // Try to parse rawText as JSON if data is not available
         try {
@@ -178,60 +395,57 @@ ${JSON.stringify(
     const trackingDataToUse = apiResponse || previousTrackingData;
     if (trackingDataToUse) {
       // Add tracking data as a user message for context
-      const shipmentNum = shipmentNumberMatch ? shipmentNumberMatch[0] : (cachedTrackingData?.input?.shipmentNumber || 'the shipment');
+      const shipmentNum = extractedInfo.shipmentNumber || cachedTrackingData?.input?.shipmentNumber || 'the shipment';
       messages.splice(-1, 0, new HumanMessage(
         `[Tracking Data Context] Here is the tracking data for shipment ${shipmentNum}:\n${JSON.stringify(trackingDataToUse, null, 2)}`
       ));
     }
     
     const response = await llm.invoke(messages);
-    let responseText = response.content;
+    let responseContent = response.content.trim();
     
-    // Clean up response text - remove markdown code blocks and JSON formatting if present
-    responseText = responseText.trim();
-    if (responseText.startsWith('```json')) {
-      responseText = responseText.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-      try {
-        const parsed = JSON.parse(responseText);
-        if (parsed.text) {
-          responseText = parsed.text;
-        }
-      } catch {
-        // If parsing fails, use the cleaned text as is
+    // Clean up response - remove markdown code blocks if present
+    if (responseContent.startsWith('```json')) {
+      responseContent = responseContent.replace(/^```json\s*/, '').replace(/\s*```$/, '');
+    } else if (responseContent.startsWith('```')) {
+      responseContent = responseContent.replace(/^```\s*/, '').replace(/\s*```$/, '');
+    }
+    
+    // Parse Claude's JSON response
+    let responseText = '';
+    let eventTypes = [];
+    
+    try {
+      const parsed = JSON.parse(responseContent);
+      responseText = parsed.text || responseContent;
+      eventTypes = parsed.events || [];
+    } catch (error) {
+      // If JSON parsing fails, use the content as plain text
+      console.warn('Failed to parse Claude response as JSON:', error);
+      responseText = responseContent;
+      // Fallback: generate show_map for initial tracking
+      if (apiResponse) {
+        eventTypes = ['show_map'];
       }
-    } else if (responseText.startsWith('```')) {
-      responseText = responseText.replace(/^```\s*/, '').replace(/\s*```$/, '');
+    }
+    
+    // Generate event objects with data based on Claude's event types
+    const trackingDataForEvents = apiResponse || previousTrackingData;
+    const events = [];
+    
+    if (trackingDataForEvents && eventTypes.length > 0) {
+      for (const eventType of eventTypes) {
+        const event = generateEventData(eventType, trackingDataForEvents);
+        events.push(event);
+      }
     }
     
     // Prepare response
     let result = {
       text: responseText,
-      events: [],
+      events: events,
       rawData: apiResponse || previousTrackingData
     };
-
-    // Add show_map event if we have tracking data
-    if (apiResponse) {
-      // Extract data from API response structure
-      const status = apiResponse.shipmentMilestone?.[0]?.status || 'Unknown';
-      const origin = apiResponse.shipperAddress 
-        ? `${apiResponse.shipperAddress.city}, ${apiResponse.shipperAddress.stateCode}`
-        : apiResponse.originAirport || 'Unknown';
-      const destination = apiResponse.consigneeAddress
-        ? `${apiResponse.consigneeAddress.city}, ${apiResponse.consigneeAddress.stateCode}`
-        : apiResponse.destinationAirport || 'Unknown';
-      
-      const summary = {
-        status: status,
-        origin: origin,
-        destination: destination,
-      };
-      
-      result.events.push({
-        type: "show_map",
-        data: summary
-      });
-    }
 
     // Save to memory
     await memory.chatHistory.addMessage(new HumanMessage(message));

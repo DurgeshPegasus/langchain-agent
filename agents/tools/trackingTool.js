@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { executeTool } from '../../tools/dynamicToolExecutor.js';
 import { getOrCreateSessionMemory } from '../../memory/sessionMemory.js';
+import { locationTool } from './locationTool.js';
 
 /**
  * Tracking tool for retrieving shipment tracking information
@@ -59,8 +60,11 @@ export const trackingTool = {
       shipmentNumber: String(shipmentNumber),
       ...params
     };
+    
     console.log("inputParams", inputParams);
-    return await executeTool({
+    
+    // Call tracking API
+    const trackingResult = await executeTool({
       sessionId,
       toolName: "tracking_tool",
       toolConfig: trackingTool.toolConfig,
@@ -68,6 +72,41 @@ export const trackingTool = {
       sessionMemory,
       bearerToken
     });
+    
+    // If tracking failed, return the error
+    if (!trackingResult.success) {
+      return trackingResult;
+    }
+    
+    // Call location API to get coordinates (graceful failure)
+    let locationCoordinates = [];
+    try {
+      const locationResult = await locationTool.func({
+        sessionId,
+        bearerToken,
+        shipmentNumber,
+        shipmentType: validShipmentType
+      });
+      
+      if (locationResult.success && locationResult.data) {
+        locationCoordinates = Array.isArray(locationResult.data.locationCoordinates) ? locationResult.data.locationCoordinates : [];
+      }
+    } catch (error) {
+      console.warn('Failed to fetch location coordinates, using empty array:', error);
+      locationCoordinates = [];
+    }
+    
+    // Add locationCoordinates to the tracking data
+    const enrichedData = {
+      ...trackingResult.data,
+      locationCoordinates: locationCoordinates
+    };
+    
+    // Return enriched tracking result
+    return {
+      ...trackingResult,
+      data: enrichedData
+    };
   }
 };
 
