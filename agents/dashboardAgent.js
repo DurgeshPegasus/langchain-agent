@@ -145,6 +145,42 @@ function calculateShipmentMetrics(allShipments, statusList = null) {
 }
 
 /**
+ * Generate a concise summary of the response text
+ * @param {string} text - The full response text to summarize
+ * @param {Object} llmInstance - The LLM instance to use for summarization
+ * @returns {Promise<string>} A concise summary of the text
+ */
+async function generateSummary(text, llmInstance) {
+  try {
+    if (!text || text.trim().length === 0) {
+      return "";
+    }
+
+    // If text is already short (less than 100 characters), return as is
+    if (text.length <= 100) {
+      return text;
+    }
+
+    const summaryPrompt = `Please provide a concise summary of the following text in 1-2 sentences. Keep it brief and focused on the key information:
+
+${text}
+
+Summary:`;
+
+    const summaryResponse = await llmInstance.invoke([
+      new HumanMessage(summaryPrompt),
+    ]);
+
+    const summary = summaryResponse.content.trim();
+    return summary;
+  } catch (error) {
+    console.warn("Failed to generate summary:", error);
+    // Fallback: return first 150 characters if summary generation fails
+    return text.length > 150 ? text.substring(0, 150) + "..." : text;
+  }
+}
+
+/**
  * Generate event data based on event type and dashboard data
  * @param {string} eventType - Event type from Claude's response
  * @param {Object} apiResponse - Dashboard API response (may contain shipments array or pre-calculated metrics)
@@ -289,8 +325,11 @@ export async function dashboardAgentHandler({
 
     // If first message and no metric request detected, greet the user
     if (isFirstMessage && !isMetricRequest && !cachedDashboardData) {
+      const greetingText =
+        "Hello! I can help you view logistics analytics and metrics. What metric would you like to see? You can ask for performance, stats, summary, or KPIs.";
       return {
-        text: "Hello! I can help you view logistics analytics and metrics. What metric would you like to see? You can ask for performance, stats, summary, or KPIs.",
+        text: greetingText,
+        summary: greetingText, // Short enough to use as summary
         events: [],
         rawData: null,
       };
@@ -326,12 +365,14 @@ export async function dashboardAgentHandler({
             error: toolResult.error || "Failed to parse response",
           };
         }
+        const errorText =
+          toolResult.error ||
+          "I couldn't retrieve dashboard metrics at this time. Please try again later.";
       } else {
         // Tool call failed
         return {
-          text:
-            toolResult.error ||
-            "I couldn't retrieve dashboard metrics at this time. Please try again later.",
+          text: errorText,
+          summary: errorText,
           events: [],
           rawData: null,
         };
@@ -493,9 +534,13 @@ ${JSON.stringify(
       }
     }
 
+    // Generate summary of the response text
+    const summary = await generateSummary(responseText, llm);
+
     // Prepare response
     let result = {
       text: responseText,
+      summary: summary,
       events: events,
       rawData: apiResponse || previousDashboardData,
     };
